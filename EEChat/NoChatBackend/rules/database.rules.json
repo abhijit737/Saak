@@ -1,0 +1,298 @@
+// Realtime Database rules for nochat. This is the enforcement boundary.
+//
+// The Dart AuthorizationService is a convenience for disabling buttons and
+// avoiding doomed round trips. It runs on a device the user controls and so
+// guarantees nothing. Anything that must actually hold is enforced here or in a
+// Cloud Function.
+//
+// Four properties this file exists to guarantee:
+//
+//  1. Deny by default. Reads and writes are false at the root and every grant
+//     below is narrow, so a path nobody thought about is closed.
+//
+//  2. Clients never write roles. The `r` and `xp` fields under members are
+//     .write false, so privilege escalation is impossible from a client
+//     regardless of application bugs. Role changes go through a callable
+//     Function using the Admin SDK, which bypasses these rules by design and
+//     applies its own guards.
+//
+//  3. Reads are granted as deep as possible. A .read that evaluates true
+//     cascades to everything beneath it and cannot be revoked lower down, so a
+//     .read at /orgs/$orgId would expose every private channel in the tenant.
+//
+//  4. Every rule repeats its own membership check. Rules have no user-defined
+//     functions, and more importantly a write is permitted if the rule at the
+//     write location *or any ancestor* allows it. A deep .write therefore has to
+//     re-state the tenancy check rather than assume an ancestor performed it.
+//     The reaction rule below is the case where this matters most.
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    // Index answering "which organizations am I in", so a client never scans
+    // /orgs. Written only by Functions on invite acceptance and removal, so it
+    // cannot be used to fabricate a membership.
+    "userOrgs": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": false
+      }
+    },
+
+    // Platform staff surface. Deliberately holds no message content: only that
+    // an organization exists, its plan, and usage counters. This is what makes
+    // "our staff cannot read your conversations" a property of the data layout
+    // rather than a policy somebody has to remember to follow.
+    "platform": {
+      ".read": "auth != null && auth.token.superadmin === true",
+      ".write": false
+    },
+
+    "users": {
+      "$uid": {
+        "fcmTokens": {
+          ".read": "auth != null && auth.uid == $uid",
+          "$tokenId": {
+            ".write": "auth != null && auth.uid == $uid",
+            ".validate": "newData.hasChildren(['t', 'ua'])",
+            "t": { ".validate": "newData.isString() && newData.val().length <= 4096" },
+            "ua": { ".validate": "newData.isNumber() && newData.val() <= now + 60000" },
+            "$other": { ".validate": false }
+          }
+        }
+      }
+    },
+
+    "orgs": {
+      "$orgId": {
+        "meta": {
+          ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/d').val() !== true",
+          ".write": false
+        },
+
+        // Readable by any active member so the client can render authors and a
+        // member directory. Writable by nobody: role assignment and profile
+        // changes both go through Functions, which keeps the audit log
+        // authoritative.
+        "members": {
+          ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/d').val() !== true",
+          "$uid": {
+            ".write": false,
+            "r": { ".write": false, ".validate": false },
+            "xp": { ".write": false, ".validate": false },
+            "d": { ".write": false, ".validate": false }
+          }
+        },
+
+        "channels": {
+          "$channelId": {
+            // Scoped to the individual channel rather than to the collection,
+            // so a private channel is invisible to non-members.
+            ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/d').val() !== true && (data.child('k').val() === 'public' || data.child('m/' + auth.uid).exists())",
+
+            // Creation only. It is allowed straight from a client because it is
+            // cheap, self-service, and routing it through a Function would put a
+            // cold start in a common interaction. Everything abusable is pinned
+            // by .validate: the creator is recorded as themselves, and a private
+            // channel must include its creator so it cannot be born orphaned.
+            //
+            // Updates and deletes are refused. Renaming, archiving and member
+            // changes go through Functions so they are audited and so the
+            // permission checks live in one place.
+            ".write": "auth != null && !data.exists() && newData.exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/d').val() !== true && root.child('orgs/' + $orgId + '/meta/s').val() !== true",
+
+            ".validate": "$channelId.matches(/^[0-9A-HJKMNP-TV-Z]{26}$/) && newData.hasChildren(['k', 'n', 'c', 'cb']) && newData.child('cb').val() === auth.uid && newData.child('c').val() > 0 && newData.child('c').val() <= now + 60000 && (newData.child('k').val() === 'public' || newData.child('k').val() === 'private' || newData.child('k').val() === 'dm' || newData.child('k').val() === 'mpdm') && (newData.child('k').val() === 'public' || newData.child('m/' + auth.uid).val() === true) && newData.child('a').val() !== true",
+
+            "k": { ".validate": "newData.isString()" },
+            "n": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 80" },
+            "c": { ".validate": "newData.isNumber()" },
+            "cb": { ".validate": "newData.isString()" },
+            "t": { ".validate": "newData.isString() && newData.val().length <= 250" },
+            "pu": { ".validate": "newData.isString() && newData.val().length <= 250" },
+            "a": { ".validate": "newData.isBoolean()" },
+            "m": {
+              "$memberId": { ".validate": "newData.val() === true" }
+            },
+            // Slack provenance is written only by the importer through the Admin
+            // SDK. A client claiming it would corrupt import idempotency.
+            "sid": { ".validate": false },
+            "$other": { ".validate": false }
+          }
+        },
+
+        "messages": {
+          "$channelId": {
+            // Messages are written straight from the client rather than through
+            // a Function. That is the biggest cost and latency decision in the
+            // system: a Function per message would put an invocation and a cold
+            // start on the hottest path in a chat app. It is only safe because
+            // every field is constrained below.
+            ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/d').val() !== true && (root.child('orgs/' + $orgId + '/channels/' + $channelId + '/k').val() === 'public' || root.child('orgs/' + $orgId + '/channels/' + $channelId + '/m/' + auth.uid).exists())",
+
+            "$messageId": {
+              // Three cases, each deliberately narrow.
+              //
+              // Create: the author must be the caller, the channel must be
+              // readable to them and not archived, the organization not
+              // suspended.
+              //
+              // Edit: author only. Immutable fields are pinned by .validate.
+              //
+              // Delete: writing a `del` tombstone rather than removing the row,
+              // so a peer that was offline converges on the deletion instead of
+              // re-propagating a message it still holds. Allowed for the author,
+              // or for an admin moderating content.
+              ".write": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/d').val() !== true && root.child('orgs/' + $orgId + '/meta/s').val() !== true && root.child('orgs/' + $orgId + '/channels/' + $channelId + '/a').val() !== true && (root.child('orgs/' + $orgId + '/channels/' + $channelId + '/k').val() === 'public' || root.child('orgs/' + $orgId + '/channels/' + $channelId + '/m/' + auth.uid).exists()) && ((!data.exists() && newData.child('a').val() === auth.uid) || (data.exists() && data.child('a').val() === auth.uid) || (data.exists() && newData.child('del').exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').val() === 'admin'))",
+
+              ".validate": "$messageId.matches(/^[0-9A-HJKMNP-TV-Z]{26}$/) && newData.hasChildren(['a', 'b', 't']) && (!data.exists() || newData.child('a').val() === data.child('a').val()) && (!data.exists() || newData.child('t').val() === data.child('t').val())",
+
+              // Authorship is pinned to the caller on create and frozen
+              // afterwards, so a message can never be attributed to anyone else.
+              "a": { ".validate": "newData.isString() && (data.exists() || newData.val() === auth.uid)" },
+
+              // The 16 KB ceiling keeps one record inside a sane payload.
+              // Longer content belongs in an attachment, and an unbounded body
+              // is a cheap way to run up somebody else's bandwidth bill.
+              "b": { ".validate": "newData.isString() && newData.val().length <= 16384" },
+
+              // A far-future timestamp would pin a message to the top of the
+              // channel forever. The past stays open because a message composed
+              // offline is legitimately older than the moment it is written.
+              "t": { ".validate": "newData.isNumber() && newData.val() > 0 && newData.val() <= now + 60000" },
+
+              "tr": { ".validate": "newData.isString() && newData.val().matches(/^[0-9A-HJKMNP-TV-Z]{26}$/)" },
+              "e": { ".validate": "newData.isNumber() && newData.val() <= now + 60000" },
+              "del": { ".validate": "newData.isNumber() && newData.val() <= now + 60000" },
+              "sub": { ".validate": "newData.isString() && newData.val().length <= 40" },
+              "rc": { ".validate": "newData.isNumber() && newData.val() >= 0" },
+
+              // Provenance is set only by the importer through the Admin SDK. A
+              // client asserting it could disguise a forged message as migrated
+              // history, which is exactly the thing a reader would trust.
+              "imp": { ".validate": false },
+
+              "at": {
+                "$index": {
+                  ".validate": "newData.hasChildren(['id', 'n', 'p'])",
+                  // Attachment paths must sit under this organization's own
+                  // prefix, otherwise a member could point a message at a file
+                  // belonging to another tenant.
+                  "p": { ".validate": "newData.isString() && newData.val().beginsWith('orgs/' + $orgId + '/')" },
+                  "id": { ".validate": "newData.isString()" },
+                  "n": { ".validate": "newData.isString() && newData.val().length <= 260" },
+                  "mt": { ".validate": "newData.isString() && newData.val().length <= 120" },
+                  "sz": { ".validate": "newData.isNumber() && newData.val() >= 0" },
+                  "w": { ".validate": "newData.isNumber()" },
+                  "h": { ".validate": "newData.isNumber()" },
+                  "$other": { ".validate": false }
+                }
+              },
+
+              "rx": {
+                "$emoji": {
+                  ".validate": "$emoji.matches(/^[a-z0-9_+-]{1,64}$/)",
+                  "$reactorId": {
+                    // Reacting has to be permitted here rather than by the
+                    // parent, because the parent refuses writes to messages the
+                    // caller did not author. That means this rule cannot lean on
+                    // any ancestor check and must restate tenancy and channel
+                    // access itself. Without those clauses, any signed-in user
+                    // anywhere could react to any message in any organization.
+                    ".write": "auth != null && $reactorId === auth.uid && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/d').val() !== true && root.child('orgs/' + $orgId + '/meta/s').val() !== true && root.child('orgs/' + $orgId + '/channels/' + $channelId + '/a').val() !== true && (root.child('orgs/' + $orgId + '/channels/' + $channelId + '/k').val() === 'public' || root.child('orgs/' + $orgId + '/channels/' + $channelId + '/m/' + auth.uid).exists())",
+                    ".validate": "newData.val() === true"
+                  }
+                }
+              },
+
+              "$other": { ".validate": false }
+            }
+          }
+        },
+
+        // Per-member read cursors driving unread badges. Scoped to the owner, so
+        // read state can be neither inspected nor forged for somebody else. This
+        // is the one hot path a client writes freely, which is safe because the
+        // data is private and self-describing.
+        "reads": {
+          "$uid": {
+            ".read": "auth != null && auth.uid == $uid",
+            ".write": "auth != null && auth.uid == $uid && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists()",
+            "$channelId": { ".validate": "newData.isNumber() && newData.val() <= now + 60000" }
+          }
+        },
+
+        // Cleaned up by onDisconnect where the SDK supports it. Windows uses the
+        // REST transport, which has no onDisconnect, so entries carry a
+        // heartbeat and a scheduled sweeper expires stale ones.
+        "presence": {
+          ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists()",
+          "$uid": {
+            ".write": "auth != null && auth.uid == $uid && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists()",
+            ".validate": "newData.hasChildren(['s', 'hb']) && newData.child('hb').val() <= now + 60000",
+            "s": { ".validate": "newData.isString() && newData.val().length <= 16" },
+            "hb": { ".validate": "newData.isNumber()" },
+            "$other": { ".validate": false }
+          }
+        },
+
+        // Ephemeral, and bounded to the caller's own key so nobody can fake
+        // somebody else typing.
+        "typing": {
+          ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists()",
+          "$channelId": {
+            "$uid": {
+              ".write": "auth != null && auth.uid == $uid && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists()",
+              ".validate": "newData.isNumber() && newData.val() <= now + 60000"
+            }
+          }
+        },
+
+        // Append-only from the server's side and read-only to admins. Client
+        // writes are refused: an audit log a client can write to is worthless,
+        // because the actions worth auditing are the ones an attacker wants to
+        // erase.
+        "audit": {
+          ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').val() === 'admin'",
+          ".write": false
+        },
+
+        // Migration job status, so an admin can watch a Slack import progress.
+        "imports": {
+          ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').val() === 'admin'",
+          ".write": false
+        },
+
+        // Live huddle presence. Readable so a member can see that a huddle is
+        // happening and join it. Writable only by Functions: a client writing
+        // this node could fake a recording flag or invent participants.
+        "huddles": {
+          ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists()",
+          ".write": false
+        },
+
+        // Recording sessions and their consent state, readable by members so the
+        // UI can show who has consented. Writable only by Functions, because the
+        // consent record is the evidence that a recording was lawful.
+        "recordings": {
+          ".read": "auth != null && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists()",
+          ".write": false,
+          "$recordingId": {
+            "consent": {
+              "$uid": {
+                // The one part a participant writes themselves: their own
+                // answer. Consent recorded on somebody's behalf is not consent.
+                // Immutable once given, so an answer cannot be quietly flipped.
+                ".write": "auth != null && auth.uid == $uid && !data.exists() && root.child('orgs/' + $orgId + '/members/' + auth.uid + '/r').exists()",
+                ".validate": "newData.hasChildren(['granted', 'at']) && newData.child('granted').isBoolean() && newData.child('at').val() <= now + 60000",
+                "granted": { ".validate": "newData.isBoolean()" },
+                "at": { ".validate": "newData.isNumber()" },
+                "$other": { ".validate": false }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

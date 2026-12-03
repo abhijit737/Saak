@@ -1,0 +1,92 @@
+rules_version = '2';
+
+// Firestore rules for nochat.
+//
+// Firestore holds only cold, query-shaped data: the membership mirror that
+// Storage rules consult, integration installations, import job records and
+// platform billing metadata. Chat lives in the Realtime Database, whose billing
+// model and persistent connections suit high-frequency fan-out far better.
+//
+// Nothing here is client-writable. Every document is maintained by Functions,
+// which keeps the RTDB copy and this mirror from drifting apart.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSuperadmin() {
+      return isSignedIn() && request.auth.token.superadmin == true;
+    }
+
+    function isActiveMember(orgId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/orgs/$(orgId)/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/orgs/$(orgId)/members/$(request.auth.uid))
+             .data.deactivated != true;
+    }
+
+    function isOrgAdmin(orgId) {
+      return isActiveMember(orgId)
+        && get(/databases/$(database)/documents/orgs/$(orgId)/members/$(request.auth.uid))
+             .data.role == 'admin';
+    }
+
+    match /orgs/{orgId} {
+      allow read: if isActiveMember(orgId);
+      allow write: if false;
+
+      // The mirror of RTDB membership, existing so Storage rules can resolve
+      // tenancy. Read-only to members and writable only by Functions, so it
+      // cannot be edited into granting access to a bucket path.
+      match /members/{userId} {
+        allow read: if isActiveMember(orgId);
+        allow write: if false;
+      }
+
+      // Installed integrations. Tokens are never stored here: they live in
+      // Secret Manager, referenced by name, so a rule mistake leaks a label
+      // rather than the ability to act on a customer's Jira instance.
+      match /integrations/{integrationId} {
+        allow read: if isOrgAdmin(orgId);
+        allow write: if false;
+      }
+
+      // Slack import job records, kept for the audit trail after the RTDB
+      // progress entry is cleaned up.
+      match /imports/{importId} {
+        allow read: if isOrgAdmin(orgId);
+        allow write: if false;
+      }
+
+      // Search index. Clients query through a callable so private-channel
+      // hits are filtered against membership before they leave the server.
+      match /searchMessages/{messageDocId} {
+        allow read, write: if false;
+      }
+
+      // Refresh tokens. A rules mistake here must not leak credentials.
+      match /integrationSecrets/{secretId} {
+        allow read, write: if false;
+      }
+
+      match /oauthStates/{stateId} {
+        allow read, write: if false;
+      }
+    }
+
+    // Platform metadata for nochat staff: plan, seat count, usage counters.
+    // Superadmin access stops here and does not extend to message content.
+    match /platform/{document=**} {
+      allow read: if isSuperadmin();
+      allow write: if false;
+    }
+
+    // Denied by default, stated explicitly so a collection added later fails
+    // closed rather than inheriting something permissive.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,36 @@
+name: nochat
+description: nochat - team messaging that keeps working when the internet does not.
+publish_to: none
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.12.0
+
+resolution: workspace
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  nochat_core: ^0.1.0
+  nochat_data: ^0.1.0
+
+  firebase_core: ^3.10.0
+  firebase_auth: ^5.4.0
+  firebase_database: ^11.3.0
+  cloud_firestore: ^5.6.0
+  cloud_functions: ^5.2.0
+  firebase_app_check: ^0.3.2
+  firebase_storage: ^12.4.0
+  firebase_messaging: ^15.2.0
+
+  intl: ^0.20.1
+  livekit_client: ^2.5.3
+  permission_handler: ^11.4.0
+  file_picker: ^8.3.7
+  url_launcher: ^6.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0

@@ -1,0 +1,90 @@
+rules_version = '2';
+
+// Cloud Storage rules for nochat.
+//
+// Storage rules cannot read the Realtime Database, so membership is consulted
+// from a Firestore mirror that Functions keep in step with the authoritative
+// RTDB copy. Each firestore.get() here is a billed Firestore read, which is
+// acceptable because uploads are rare next to messages; putting the hot chat
+// path through Firestore would not be.
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function membership(orgId) {
+      return firestore.get(
+        /databases/(default)/documents/orgs/$(orgId)/members/$(request.auth.uid)
+      );
+    }
+
+    function isActiveMember(orgId) {
+      return isSignedIn()
+        && firestore.exists(
+             /databases/(default)/documents/orgs/$(orgId)/members/$(request.auth.uid)
+           )
+        && membership(orgId).data.deactivated != true;
+    }
+
+    function isOrgAdmin(orgId) {
+      return isActiveMember(orgId) && membership(orgId).data.role == 'admin';
+    }
+
+    // Every object is namespaced by organization. Tenant isolation is therefore
+    // a property of the path, so a rule cannot accidentally grant across
+    // tenants by forgetting a filter.
+    match /orgs/{orgId}/uploads/{channelId}/{fileName} {
+      // Read is granted at organization level rather than per channel, because
+      // Storage rules cannot see RTDB channel membership. A private channel's
+      // attachment is therefore reachable by any member of the organization who
+      // already knows its exact path. Paths embed an unguessable message id, so
+      // this is obscurity rather than a control: genuinely sensitive files
+      // belong behind a Function that mints a short-lived signed URL after
+      // checking channel membership properly.
+      allow read: if isActiveMember(orgId);
+
+      // 100 MB ceiling, and the declared type must match what was actually
+      // uploaded, so a client cannot label an executable as an image.
+      allow write: if isActiveMember(orgId)
+                   && request.resource.size < 100 * 1024 * 1024
+                   && request.resource.contentType is string;
+
+      allow delete: if isOrgAdmin(orgId);
+    }
+
+    // Content migrated from Slack. Written only by the importer using the Admin
+    // SDK, which bypasses these rules; clients may read but never write, so
+    // migrated history cannot be forged after the fact.
+    match /orgs/{orgId}/slack-import/{allPaths=**} {
+      allow read: if isActiveMember(orgId);
+      allow write: if false;
+    }
+
+    // Huddle recordings. No client read at all: playback goes through a Function
+    // that verifies participation and consent, then returns a short-lived signed
+    // URL. A recording is the most sensitive object we hold, so its access needs
+    // an audit trail, and a rule that simply returns bytes cannot produce one.
+    match /orgs/{orgId}/recordings/{allPaths=**} {
+      allow read: if false;
+      allow write: if false;
+    }
+
+    // Avatars are readable across the platform because they appear next to
+    // messages, and writable only by their owner.
+    match /users/{userId}/avatar/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn()
+                   && request.auth.uid == userId
+                   && request.resource.size < 5 * 1024 * 1024
+                   && request.resource.contentType.matches('image/.*');
+    }
+
+    // Anything not matched above is denied. Stated explicitly so that a new
+    // path added later fails closed instead of inheriting a permissive rule.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

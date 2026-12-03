@@ -1,0 +1,12 @@
+{
+  "ExpandedNodes": [
+    "",
+    "\\NoChatBackend",
+    "\\NoChatBackend\\functions",
+    "\\NoChatBackend\\functions\\src",
+    "\\NoChatBackend\\functions\\src\\constants",
+    "\\NoChatBackend\\functions\\src\\slack"
+  ],
+  "SelectedNode": "\\NoChatBackend\\functions\\src\\constants\\wire-values.ts",
+  "PreviewInSolutionExplorer": false
+}

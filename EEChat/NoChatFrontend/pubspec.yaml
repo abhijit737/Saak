@@ -1,0 +1,17 @@
+name: nochat_workspace
+publish_to: none
+
+environment:
+  sdk: ^3.12.0
+
+# Dart pub workspaces. Every package below resolves against one shared lockfile,
+# so a transitive version conflict surfaces here rather than at the point some app
+# tries to depend on two of our packages at once.
+workspace:
+  - packages/nochat_core
+  - packages/nochat_data
+  - apps/nochat
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0
